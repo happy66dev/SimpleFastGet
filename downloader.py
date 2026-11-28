@@ -51,11 +51,11 @@ def get_file_size(url):
     raise RuntimeError("无法获取文件大小")
 
 def preallocate_file(path, size):
-    """预分配文件大小，Windows 上用 fsutil 避免零填充。"""
+    """预分配文件大小，Windows 上用 fsutil 避免零填充。只在文件不存在时调用。"""
     if os.name == "nt":
-        if os.path.exists(path):
-            os.remove(path)
         try:
+            if os.path.exists(path):
+                os.remove(path)
             result = subprocess.run(
                 ["fsutil", "file", "createnew", str(path), str(size)],
                 capture_output=True, text=True, timeout=300,
@@ -163,6 +163,8 @@ def download_chunk(url, file_path, start, end, idx, controller, renderer, retrie
                             if written - last_report >= (1 << 20):
                                 renderer.update_active_bytes(idx, written)
                                 last_report = written
+                    f.flush()
+                    os.fsync(f.fileno())
                 renderer.update_active_bytes(idx, written)
                 if written != expected: raise RuntimeError(f"长度不符 {written}/{expected}")
             controller.record_success(); return
@@ -190,9 +192,11 @@ class ProgressRenderer(threading.Thread):
         self.last_cb = 0
         self.last_cb_time = time.time()
         self.inst_speed = 0.0
+        self.last_write_time = time.time()
     def update_active_bytes(self, idx, written):
         with self.lock:
             self.active_bytes[idx] = written
+            self.last_write_time = time.time()
     def set_chunk_state(self, idx, state):
         with self.lock:
             old = self.chunk_states[idx]
@@ -207,13 +211,6 @@ class ProgressRenderer(threading.Thread):
                 self.active_bytes.pop(idx, None)
     def set_message(self, msg):
         self.message = msg; self.message_time = time.time()
-    def compute_speed(self):
-        with self.lock:
-            now = time.time()
-            while self.success_times and now - self.success_times[0][0] > 30: self.success_times.popleft()
-            if not self.success_times: return 0.0
-            total = sum(b for _, b in self.success_times)
-            return total / max(now - self.success_times[0][0], 1)
     def render_heatmap(self, states, width):
         n = len(states)
         if n == 0: return ""
@@ -244,6 +241,7 @@ class ProgressRenderer(threading.Thread):
             self.last_cb = cb
             self.last_cb_time = now_locked
             speed = self.inst_speed
+            lwt = self.last_write_time
         dc = sum(1 for s in states if s == 'done'); ac = sum(1 for s in states if s == 'active')
         now = time.time(); elapsed = now - self.start_time
         frac = cb / self.total_size if self.total_size else 0; pct = frac * 100
@@ -262,7 +260,11 @@ class ProgressRenderer(threading.Thread):
             f"并发{C.CYAN}{self.limiter.limit}{C.RESET} | "
             f"速度{C.MAGENTA}{fmt_bytes(speed)}/s{C.RESET} | 已用{fmt_time(elapsed)}{eta_s}"
         )
-        lines.append(f"{C.DIM}  {self.message}{C.RESET}" if self.message and now - self.message_time < 10 else "")
+        since_write = now - lwt
+        if since_write > 30 and dc < self.num_chunks:
+            lines.append(f"{C.RED}⚠ {since_write:.0f}s 无新数据写入，检查磁盘/网络{C.RESET}")
+        else:
+            lines.append(f"{C.DIM}  {self.message}{C.RESET}" if self.message and now - self.message_time < 10 else "")
         out = []
         if self.prev_lines > 0: out.append(f'\033[{self.prev_lines}A')
         for line in lines: out.append('\033[2K' + line + '\n')
@@ -287,7 +289,9 @@ class ProgressRenderer(threading.Thread):
 
 def save_status(path, status):
     tmp = path + ".tmp"
-    with open(tmp, "w") as f: json.dump(status, f)
+    s = dict(status)
+    s["done"] = sorted(s["done"])
+    with open(tmp, "w") as f: json.dump(s, f)
     os.replace(tmp, path)
 
 def main():
@@ -308,41 +312,74 @@ def main():
     total_size, etag = get_file_size(args.url)
     print(f"{C.GREEN}✓{C.RESET} 大小: {total_size:,} bytes ({total_size/1024/1024/1024:.2f} GB)")
     print(f"{C.GREEN}✓{C.RESET} ETag: {etag}")
-
-    chunk_size = max(MIN_CHUNK_SIZE, total_size // max(initial * 16, 1))
-    num_chunks = (total_size + chunk_size - 1) // chunk_size
-    print(f"{C.GREEN}✓{C.RESET} 分块: {num_chunks} × {fmt_bytes(chunk_size)}")
     print(f"{C.GREEN}✓{C.RESET} 初始并发: {initial}（范围 {min_t}–{max_t}）")
 
+    # 先读状态文件，只比较 URL / 总大小 / ETag
     status = None
     if os.path.exists(status_path):
         try:
             with open(status_path) as f: status = json.load(f)
-            if (status.get("url") != args.url or status.get("total_size") != total_size
-                    or status.get("chunk_size") != chunk_size or status.get("etag") != etag):
-                print(f"{C.YELLOW}⚠ 状态不匹配，重新开始{C.RESET}"); status = None
-            else:
-                print(f"{C.GREEN}✓{C.RESET} 已恢复: {len(status['done'])}/{num_chunks} 块")
+            if (status.get("url") != args.url
+                    or status.get("total_size") != total_size
+                    or status.get("etag") != etag):
+                print(f"{C.YELLOW}⚠ URL/大小/ETag 不匹配，重新开始{C.RESET}")
+                status = None
         except Exception as e:
-            print(f"{C.YELLOW}⚠ 状态文件损坏: {e}{C.RESET}"); status = None
-    if status is None:
-        status = {"url": args.url, "total_size": total_size, "chunk_size": chunk_size,
-                  "etag": etag, "done": []}
+            print(f"{C.YELLOW}⚠ 状态文件损坏: {e}{C.RESET}")
+            status = None
 
-    if not out_path.exists() or out_path.stat().st_size != total_size:
-        if out_path.exists():
-            print(f"{C.YELLOW}⚠ 文件大小不符，删除重建（已完成块记录将清空）{C.RESET}")
+    # 有旧状态且兼容 → 沿用旧分块；否则新分块
+    if status is not None and "chunk_size" in status:
+        chunk_size = status["chunk_size"]
+        num_chunks = (total_size + chunk_size - 1) // chunk_size
+        print(f"{C.GREEN}✓{C.RESET} 沿用旧分块: {num_chunks} × {fmt_bytes(chunk_size)}")
+        status["done"] = set(status.get("done", []))
+        print(f"{C.GREEN}✓{C.RESET} 已恢复: {len(status['done'])}/{num_chunks} 块")
+    else:
+        chunk_size = max(MIN_CHUNK_SIZE, total_size // max(initial * 16, 1))
+        num_chunks = (total_size + chunk_size - 1) // chunk_size
+        print(f"{C.GREEN}✓{C.RESET} 新分块: {num_chunks} × {fmt_bytes(chunk_size)}")
+        status = {"url": args.url, "total_size": total_size, "chunk_size": chunk_size,
+                  "etag": etag, "done": set()}
+
+    # 文件预分配：只在文件不存在时创建；大小不符时报错，不删除
+    if not out_path.exists():
         print(f"{C.CYAN}预分配 {total_size:,} bytes...{C.RESET}")
         preallocate_file(str(out_path), total_size)
-        status["done"] = []; save_status(status_path, status)
+        status["done"] = set(); save_status(status_path, status)
+    elif out_path.stat().st_size != total_size:
+        actual = out_path.stat().st_size
+        print(f"{C.RED}❌ 文件大小不符，拒绝自动删除重建{C.RESET}")
+        print(f"   期望 {total_size:,} bytes，实际 {actual:,} bytes")
+        print(f"   如果你用 pmtiles edit 修改过 header，文件大小变化是正常的。")
+        print(f"   要重新下载，请手动删除以下文件后重跑：")
+        print(f"     {out_path}")
+        print(f"     {status_path}")
+        sys.exit(3)
 
     done_set = set(status["done"])
+    if len(done_set) > num_chunks:
+        print(f"{C.RED}❌ 状态文件不一致：done={len(done_set)}，num_chunks={num_chunks}{C.RESET}")
+        print(f"   状态文件可能损坏，请删除 {status_path} 后重跑")
+        sys.exit(4)
+
     todo = [i for i in range(num_chunks) if i not in done_set]
+    print(f"{C.CYAN}待下载 {len(todo)} 块{C.RESET}")
+    if 0 < len(todo) <= 20:
+        print(f"   块索引: {todo}")
+    elif len(todo) > 20:
+        print(f"   块索引: {todo[:20]} ...")
+
     if not todo:
-        print(f"{C.GREEN}✓ 已完成{C.RESET}")
-        try: os.remove(status_path)
-        except Exception: pass
-        return
+        if len(done_set) == num_chunks:
+            print(f"{C.GREEN}✓ 已完成{C.RESET}")
+            try: os.remove(status_path)
+            except Exception: pass
+            return
+        else:
+            print(f"{C.RED}❌ 状态文件不一致：done={len(done_set)}，num_chunks={num_chunks}{C.RESET}")
+            print(f"   状态文件损坏，请删除 {status_path} 后重跑")
+            sys.exit(4)
 
     limiter = AdaptiveLimiter(initial, min_limit=min_t, max_limit=max_t)
     controller = AdaptiveController(limiter, user_initial=initial, max_limit=max_t)
@@ -364,7 +401,7 @@ def main():
             renderer.set_chunk_state(idx, 'active')
             download_chunk(args.url, str(out_path), start, end, idx, controller, renderer)
             with lock:
-                status["done"].append(idx); save_status(status_path, status)
+                status["done"].add(idx); save_status(status_path, status)
             renderer.set_chunk_state(idx, 'done')
         except Exception as e:
             if STOP_EVENT.is_set():
@@ -408,6 +445,10 @@ def main():
     if failed_chunks:
         print(f"{C.RED}⚠ {len(failed_chunks)} 块失败，重跑可续传{C.RESET}")
         for idx, err in failed_chunks[:5]: print(f"  chunk {idx}: {err}")
+        # 关键修复：失败时明确告诉用户状态文件里记录的是哪些块
+        done_now = sorted(status["done"])
+        print(f"{C.CYAN}当前状态文件已记录 {len(done_now)}/{num_chunks} 块完成{C.RESET}")
+        print(f"{C.CYAN}重跑同一条命令将只重试未完成的 {num_chunks - len(done_now)} 块{C.RESET}")
         sys.exit(2)
     print(f"{C.GREEN}✅ 完成: {out_path}{C.RESET}")
     try: os.remove(status_path)
